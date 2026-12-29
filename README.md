@@ -1,4 +1,4 @@
-# distributed-memcache
+# scaling-memcache-lab
 
 An educational project that shows what memcached does for a read-heavy API. A NestJS service reads from a Postgres table with millions of rows, and the same service can be load-tested with the cache switched off (baseline) and on.
 
@@ -108,7 +108,7 @@ Terms and abbreviations used in the tests and results. "k6" means the term comes
 | **Wave** (this repo) | One round of the burst experiment: expire the hot key, then fire one burst. `WAVES=5` repeats this 5 times so the result is an average, not a fluke. |
 | **Herd / thundering herd** | Many requests miss the same key at once and all run the same expensive query. |
 | **Lease** | A lock on the right to refresh a key. Whoever holds it queries the database; the others wait or use the old value. |
-| **TTL** | Time to live: how long a cached value stays fresh, in seconds (`TTL=3`, `?ttl=`). |
+| **TTL** | Time to live: how long a cached value stays fresh, in seconds (`?ttl=`). |
 | **Soft / hard expiry** | Soft: the app treats the value as out of date, but it is still stored and can be served as stale. Hard: memcached has deleted it. |
 | **Stale** | A previous value that has passed its TTL but is still served so nobody has to wait. |
 | **MODE** | Strategy under test: `naive`, `lease` or `lease-stale`. |
@@ -168,26 +168,9 @@ Repeat with `mode=naive` and `mode=lease-stale` and compare `db.queries` and `db
 
 ### Performance tests
 
-`yarn k6` runs the `grafana/k6` container against your API; how it works and the shared options (`VUS`, `DURATION`, `BASE_URL`) are in [section 5](#5-miscellaneous-performance-testing-cache-vs-no-cache).
+`yarn k6` runs the `grafana/k6` container against your API; how it works and the shared option `BASE_URL` is in [section 5](#5-miscellaneous-performance-testing-cache-vs-no-cache).
 
-### Why two tests?
-
-They answer different questions, so both are kept.
-
-| | `herd-burst.js` | `herd.js` |
-|---|---|---|
-| Question | Does the lease collapse N queries into 1? | What does a herd do to a busy system, and what do leases buy? |
-| Load | 1 VU: expire the key, then fire `BURST` requests at once, repeated `WAVES` times | Many VUs hitting one hot key continuously with a short TTL |
-| Expiry | Forced by the test, once per wave | Natural, from the TTL running out |
-| Result | Exact and repeatable (N queries per wave vs 1) | Realistic but noisier; the number of herds depends on timing |
-| Shows | The mechanism | Throughput and tail latency under sustained load |
-
-- **Burst is the controlled experiment.** Because the test controls both the expiry and the burst, `DB queries per wave` is exact: `naive` costs N and a lease costs 1. It is artificial, though. Nobody forces expiries in production, and one VU says nothing about sustained throughput.
-- **Steady load is the realistic one.** Herds form on their own each time the TTL runs out, while normal traffic continues. It shows the cost to the whole system, because a herd also slows requests that were not part of it (they queue behind the same 20-connection database pool). It is also the closer match to the paper's measurement: peak database query rate with and without leases.
-
-If you only run one, run the burst test: it proves the mechanism and its numbers are easy to explain.
-
-**Burst test (the clean experiment): `k6/herd-burst.js`.** One VU repeats `WAVES` times: expire the key, then fire `BURST` simultaneous requests. The report shows DB queries per wave.
+**Burst test: `k6/herd-burst.js`.** One VU repeats `WAVES` times: expire the key, then fire `BURST` simultaneous requests. The report shows DB queries per wave.
 
 ```bash
 yarn k6 -e MODE=naive       -e BURST=50 -e WAVES=5 /scripts/herd-burst.js
@@ -202,33 +185,33 @@ yarn k6 -e MODE=lease-stale -e BURST=50 -e WAVES=5 /scripts/herd-burst.js
 | `WAVES` | `5` | Number of expiries |
 | `HARD` | `false` | `true` deletes the key (cold herd). By default it is expired but kept, so `lease-stale` can serve stale. |
 
-**Steady-load test: `k6/herd.js`.** Many VUs hit one hot key with a short TTL, so natural expiry creates herds while the test runs.
-
-```bash
-yarn k6 -e MODE=naive       -e VUS=50 -e DURATION=30s -e TTL=3 /scripts/herd.js
-yarn k6 -e MODE=lease       -e VUS=50 -e DURATION=30s -e TTL=3 /scripts/herd.js
-yarn k6 -e MODE=lease-stale -e VUS=50 -e DURATION=30s -e TTL=3 /scripts/herd.js
-```
-
-Both scripts reset the demo before starting and print a summary line at the end (`[burst]` / `[herd]`) with DB queries, peak concurrent DB queries and the outcome counts. They read the API's `/demo/metrics`. The default `BASE_URL` assumes port 3000; if your API runs elsewhere, add `-e BASE_URL=http://host.docker.internal:<port>`.
+The script resets the demo before starting and prints a summary at the end (`[burst]`) with DB queries, peak concurrent DB queries and the outcome counts. It reads the API's `/demo/metrics`. The default `BASE_URL` assumes port 3000; if your API runs elsewhere, add `-e BASE_URL=http://host.docker.internal:<port>`.
 
 ### Example results (5M rows, System: Mac Mini M4)
 
-Burst of 40 simultaneous requests after an expiry:
+**Burst test** (`k6/herd-burst.js`, `BURST=50`, `WAVES=5`): each wave expires the key and fires 50 simultaneous requests.
 
-| Mode | DB queries | Peak concurrent DB queries | Slowest request |
-|---|---|---|---|
-| `naive` | 40 | 40 | ~5.0s |
-| `lease` | 1 | 1 | ~0.25s (waiting for the owner) |
-| `lease-stale` | 1 | 1 | ~0.23s (only the owner; the other 39 answered in a few ms with the stale value) |
+| Mode | DB queries (5 waves) | Per wave | Peak concurrent DB queries | Slowest request of a wave (`wave_duration`, avg) | Request time median | p95 | p99 | Whole test |
+|---|---|---|---|---|---|---|---|---|
+| `naive` | 250 | 50 | 50 | 5.78s | 3.16s | 5.88s | 5.97s | 37.7s |
+| `lease` | 5 | 1 | 1 | 254ms | 249ms | 267ms | 269ms | 7.7s |
+| `lease-stale` | 5 | 1 | 1 | 239ms | **12ms** | 16ms | 248ms | 7.8s |
 
-Steady load, 50 VUs, 12s, TTL 3s (about 4 expiries):
+Outcomes per run (251 requests = 5 waves x 50, plus one warm-up request that is not counted in the DB query numbers above):
 
-| Mode | Requests | DB queries | Peak concurrent DB | Max latency |
-|---|---|---|---|---|
-| `naive` | 129k | 100 (~25 per herd) | 50 | 8.9s |
-| `lease` | 289k | 5 | 1 | 241ms |
-| `lease-stale` | 298k | 4 | 1 | 513ms |
+| Mode | Outcomes |
+|---|---|
+| `naive` | 251 `miss` |
+| `lease` | 6 `lease-owner`, 245 `lease-wait` |
+| `lease-stale` | 6 `lease-owner`, 245 `stale` |
+
+What the numbers show:
+
+- **The herd is 50 queries per wave.** `naive` ran the same expensive query 250 times, with all 50 of each wave running at once (`peakConcurrent` = 50). Both lease modes ran it once per wave, 5 in total. That is 50x fewer queries.
+- **The herd also slows everything down.** Fifty parallel scans queue behind the 20-connection pool, so a `naive` wave took 5.8s against about 0.25s with a lease (roughly 23x), and the whole test took 37.7s against 7.7s.
+- **`lease` makes the 49 losers wait for one query.** Everyone finishes at about the time of a single query (~250ms), so the median is ~249ms.
+- **`lease-stale` removes that wait.** The median drops to 12ms, about 20x better than `lease`, because the 49 losers get the old value immediately.
+- **The `lease-stale` p99 is the lease owner.** One request in 50 (2%) is the owner and still pays the full ~250ms query, so it shows up at p99 and in `wave_duration`. That is why `wave_duration` is no better than `lease` while the median is far better. It is the price of serving stale data: one request per wave refreshes it.
 
 Your numbers will differ with hardware and row count. A smaller table makes the query cheaper and the herd less dramatic.
 
@@ -321,7 +304,7 @@ src/db/                  Postgres pool
 src/cache/               memcached wiring + cache-aside helper
 src/herd/                thundering-herd demo (naive / lease / lease-stale)
 src/products/            controller + service (cached public methods, *Db loaders)
-k6/                      load-test scripts (incl. herd.js, herd-burst.js) and shared config
+k6/                      load-test scripts (herd-burst.js for the herd demo, others for cache vs no cache) and shared config
 docker-compose.yml       postgres, memcached, k6 (profile)
 ```
 
