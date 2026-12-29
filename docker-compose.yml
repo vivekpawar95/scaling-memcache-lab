@@ -1,0 +1,25 @@
+services:
+  memcached:
+    image: memcached:alpine3.25
+    command:
+      - --conn-limit=1024
+      - --memory-limit=64
+      - --threads=4
+    ports:
+      - 11211:11211
+  db:
+    image: postgres:19.0-alpine3.25
+    environment:
+      POSTGRES_PASSWORD: example
+    ports:
+      - 5432:5432
+  # Load tests: docker compose run --rm k6 run /scripts/stats.js
+  k6:
+    image: grafana/k6:latest
+    profiles: [k6]
+    volumes:
+      - ./k6:/scripts:ro
+    environment:
+      BASE_URL: http://host.docker.internal:3000
+    extra_hosts:
+      - host.docker.internal:host-gateway
