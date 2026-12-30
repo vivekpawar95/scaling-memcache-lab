@@ -53,7 +53,7 @@ export function teardown(data) {
   console.log(
     `\n[burst] mode=${MODE} waves=${WAVES} burst=${BURST}  requests=${m.requests}` +
       `\n[burst] DB queries during waves: ${herdQueries}  (${(herdQueries / WAVES).toFixed(1)} per wave, ideal with a lease = 1)` +
-      `\n[burst] peak concurrent DB queries: ${m.db.peakConcurrent}` +
+      `\n[burst] peak DB demand (running + queued): ${m.db.peakConcurrent}` +
       `\n[burst] outcomes: ${JSON.stringify(m.outcomes)}`,
   );
 }

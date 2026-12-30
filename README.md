@@ -114,20 +114,20 @@ Terms and abbreviations used in the tests and results. "k6" means the term comes
 | **MODE** | Strategy under test: `naive`, `lease` or `lease-stale`. |
 | **Outcome** | What happened to one request, from `X-Cache-Result`: `hit` (fresh value from the cache), `miss` (naive: went to the DB), `lease-owner` (won the lease and queried the DB), `lease-wait` (waited for the owner's value), `lease-timeout` (waited too long, queried the DB anyway), `stale` (served the old value). |
 | **`db.queries`** | How many times the expensive query actually ran. The headline number: lower is better. |
-| **`peakConcurrent`** | The most expensive queries running at the same moment. Shows how hard the database was hit. |
+| **`peakConcurrent`** | Peak number of requests that needed the database at the same moment: queries running plus requests queued for a connection. It is counted in the API, before the connection pool, so it can exceed the pool size. Postgres itself never runs more than 20 of them at once (the pool limit). |
 | **Cold / warm** | Cold: nothing cached for the key yet. Warm: a value is already there. |
 
 ## 4. Thundering herd and leases
 
 ### The problem
 
-A hot key expires. For the next few hundred milliseconds, every request that arrives sees a miss, and every one of them runs the same expensive query. The database gets N identical queries at once, slows down, requests pile up behind the connection pool, and the cache stays empty for even longer. With a cache in front of a busy database this can take the database down.
+A hot key expires. For the next few hundred milliseconds, every request that arrives sees a miss, and every one of them runs the same expensive query. The database gets N identical queries, as many at once as the connection pool allows, and slows down. The remaining requests pile up behind the pool, and the cache stays empty for even longer. With a cache in front of a busy database this can take the database down.
 
 ### Facebook's fix: leases
 
 In [Scaling Memcache at Facebook](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf), a miss returns a **lease token** to exactly one client. That client alone fetches from the database and writes the value back. Other clients that miss are told to wait briefly and retry, or they are handed the previous (stale) value.
 
-Open-source memcached has no leases (Facebook patched their own build). This project emulates the mechanism with memcached's atomic `add` command, which only succeeds if the key does not exist. It lives in `CachedService.tryLock()` (`src/cache/cached.service.ts`): cache-manager has no set-if-absent, so it uses the memcached client that the global cache already holds, on the same connection. The first request to `add` the lock key becomes the lease holder. The lock has a 10s expiry, so a crashed holder cannot block refreshes forever. This gives the herd protection but not the token check Facebook also uses to reject stale writes during invalidation races.
+This project implements the lease with memcached's atomic `add` command, which only succeeds if the key does not exist. (Memcached 1.6 also ships herd protection in its meta commands; we use `add` here.) It lives in `CachedService.tryLock()` (`src/cache/cached.service.ts`): cache-manager has no set-if-absent, so it uses the memcached client that the global cache already holds, on the same connection. The first request to `add` the lock key becomes the lease holder. The lock has a 10s expiry, so a crashed holder cannot block refreshes forever. This gives the herd protection but not the token check Facebook also uses to reject stale writes during invalidation races.
 
 ### Three strategies
 
@@ -145,7 +145,7 @@ Helper endpoints:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /demo/metrics` | Requests, DB queries, **peak concurrent DB queries**, counts per outcome |
+| `GET /demo/metrics` | Requests, DB queries, **peak DB demand** (`peakConcurrent`: running + queued), counts per outcome |
 | `POST /demo/reset` | Zero the counters and clear the demo keys |
 | `POST /demo/expire` | Delete the hot key (a cold herd) |
 | `POST /demo/expire?soft=true` | Mark it expired but keep the value, so `lease-stale` has something to serve |
@@ -185,13 +185,13 @@ yarn k6 -e MODE=lease-stale -e BURST=50 -e WAVES=5 /scripts/herd-burst.js
 | `WAVES` | `5` | Number of expiries |
 | `HARD` | `false` | `true` deletes the key (cold herd). By default it is expired but kept, so `lease-stale` can serve stale. |
 
-The script resets the demo before starting and prints a summary at the end (`[burst]`) with DB queries, peak concurrent DB queries and the outcome counts. It reads the API's `/demo/metrics`. The default `BASE_URL` assumes port 3000; if your API runs elsewhere, add `-e BASE_URL=http://host.docker.internal:<port>`.
+The script resets the demo before starting and prints a summary at the end (`[burst]`) with DB queries, peak DB demand (running + queued) and the outcome counts. It reads the API's `/demo/metrics`. The default `BASE_URL` assumes port 3000; if your API runs elsewhere, add `-e BASE_URL=http://host.docker.internal:<port>`.
 
 ### Example results (5M rows, System: Mac Mini M4)
 
 **Burst test** (`k6/herd-burst.js`, `BURST=50`, `WAVES=5`): each wave expires the key and fires 50 simultaneous requests.
 
-| Mode | DB queries (5 waves) | Per wave | Peak concurrent DB queries | Slowest request of a wave (`wave_duration`, avg) | Request time median | p95 | p99 | Whole test |
+| Mode | DB queries (5 waves) | Per wave | Peak DB demand (running + queued) | Slowest request of a wave (`wave_duration`, avg) | Request time median | p95 | p99 | Whole test |
 |---|---|---|---|---|---|---|---|---|
 | `naive` | 250 | 50 | 50 | 5.78s | 3.16s | 5.88s | 5.97s | 37.7s |
 | `lease` | 5 | 1 | 1 | 254ms | 249ms | 267ms | 269ms | 7.7s |
@@ -207,8 +207,8 @@ Outcomes per run (251 requests = 5 waves x 50, plus one warm-up request that is 
 
 What the numbers show:
 
-- **The herd is 50 queries per wave.** `naive` ran the same expensive query 250 times, with all 50 of each wave running at once (`peakConcurrent` = 50). Both lease modes ran it once per wave, 5 in total. That is 50x fewer queries.
-- **The herd also slows everything down.** Fifty parallel scans queue behind the 20-connection pool, so a `naive` wave took 5.8s against about 0.25s with a lease (roughly 23x), and the whole test took 37.7s against 7.7s.
+- **The herd is 50 queries per wave.** `naive` ran the same expensive query 250 times, with all 50 requests of each wave needing the database at the same time (`peakConcurrent` = 50). The pool let at most 20 run at once, and the rest queued. Both lease modes ran it once per wave, 5 in total. That is 50x fewer queries.
+- **The herd also slows everything down.** Fifty full-table scans compete for 20 connections, so a `naive` wave took 5.8s against about 0.25s with a lease (roughly 23x), and the whole test took 37.7s against 7.7s.
 - **`lease` makes the 49 losers wait for one query.** Everyone finishes at about the time of a single query (~250ms), so the median is ~249ms.
 - **`lease-stale` removes that wait.** The median drops to 12ms, about 20x better than `lease`, because the 49 losers get the old value immediately.
 - **The `lease-stale` p99 is the lease owner.** One request in 50 (2%) is the owner and still pays the full ~250ms query, so it shows up at p99 and in `wave_duration`. That is why `wave_duration` is no better than `lease` while the median is far better. It is the price of serving stale data: one request per wave refreshes it.
@@ -218,7 +218,7 @@ Your numbers will differ with hardware and row count. A smaller table makes the 
 ### Reading the results
 
 - **`db.queries` is the headline number.** `naive` scales with concurrency, and the lease modes stay at about one per expiry.
-- **`peakConcurrent` is the damage.** It shows how many queries hit the database (and the 20-connection pool) at the same moment.
+- **`peakConcurrent` is the demand.** It shows how many requests needed the database at the same moment. Anything above 20 was waiting for a pool connection, not running in Postgres.
 - **Leases trade latency for protection.** `lease` makes losers wait for one query. `lease-stale` removes the wait but accepts data up to one query older than the TTL. That is the same trade Facebook describes.
 - **Cold start is different.** If there is no previous value at all (first request, or `HARD=true`), `lease-stale` has nothing to serve and behaves like `lease`.
 - **`lease-timeout` should stay at 0.** If it climbs, the owner is slower than the 3s wait limit and waiters are querying the DB themselves.

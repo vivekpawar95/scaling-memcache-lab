@@ -59,9 +59,9 @@ export class CachedService {
   }
 
   /**
-   * Lease emulation. Memcached has no native leases (Facebook patched theirs),
-   * but its `add` command is atomic and only succeeds if the key does not exist,
-   * so exactly one caller wins. cache-manager has no set-if-absent, so this goes
+   * Lease built on memcached's `add` command, which is atomic and only succeeds
+   * if the key does not exist, so exactly one caller wins. (Memcached 1.6 also has
+   * herd protection in its meta commands; we use `add` here.) cache-manager has no set-if-absent, so this goes
    * through the memcached client the global cache already holds (same connection).
    * The lock expires after `ttlSec` so a crashed holder can't block forever.
    * Returns true if the caller now holds the lock. If memcached is unreachable it

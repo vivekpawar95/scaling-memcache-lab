@@ -51,7 +51,7 @@ export class HerdController {
     return { reset: true };
   }
 
-  // GET /demo/metrics   DB queries, peak concurrent DB queries, per-outcome counts
+  // GET /demo/metrics   DB queries, peak DB demand (running + queued), per-outcome counts
   @Get('metrics')
   metrics() {
     return this.herd.metrics();
