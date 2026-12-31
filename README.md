@@ -213,6 +213,22 @@ What the numbers show:
 - **`lease-stale` removes that wait.** The median drops to 12ms, about 20x better than `lease`, because the 49 losers get the old value immediately.
 - **The `lease-stale` p99 is the lease owner.** One request in 50 (2%) is the owner and still pays the full ~250ms query, so it shows up at p99 and in `wave_duration`. That is why `wave_duration` is no better than `lease` while the median is far better. It is the price of serving stale data: one request per wave refreshes it.
 
+#### Screenshots of these runs
+
+> The screenshots were taken before a label was renamed. Where they say `peak concurrent DB queries`, read `peak DB demand (running + queued)`: at most 20 queries ran in Postgres at once.
+
+**`naive`**: 250 DB queries
+
+![k6 output for herd-burst.js in naive mode: 250 DB queries, 50 per wave, average wave 5.78s](docs/images/herd-burst-naive.png)
+
+**`lease`**: 5 DB queries, the other requests wait
+
+![k6 output for herd-burst.js in lease mode: 5 DB queries, 1 per wave, median request 249ms](docs/images/herd-burst-lease.png)
+
+**`lease-stale`**: 5 DB queries, the other requests get the stale value
+
+![k6 output for herd-burst.js in lease-stale mode: 5 DB queries, 1 per wave, median request 12ms](docs/images/herd-burst-lease-stale.png)
+
 Your numbers will differ with hardware and row count. A smaller table makes the query cheaper and the herd less dramatic.
 
 ### Reading the results
@@ -305,6 +321,7 @@ src/cache/               memcached wiring + cache-aside helper
 src/herd/                thundering-herd demo (naive / lease / lease-stale)
 src/products/            controller + service (cached public methods, *Db loaders)
 k6/                      load-test scripts (herd-burst.js for the herd demo, others for cache vs no cache) and shared config
+docs/images/             screenshots of the k6 runs
 docker-compose.yml       postgres, memcached, k6 (profile)
 ```
 
